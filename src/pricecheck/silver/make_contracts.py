@@ -7,6 +7,7 @@ import yaml
 
 from pricecheck.ingest.profile import ROOT, open_payload
 from pricecheck.silver import contract as C
+from pricecheck.silver.model import Decoder  # noqa: F401  registers the cp1252_fallback handler header() decodes with
 
 DEPRECATED = {"2.0.0"}
 

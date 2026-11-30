@@ -44,3 +44,14 @@ def test_contract_accepts_current_real_file(slug):
     layout, ver, cols = observed_header(ROOT / p["file"], p)
     errs, _ = C.validate_header(C.load(slug), layout, ver, cols)
     assert errs == []
+
+
+def test_make_contracts_registers_its_decoding_handler_when_run_alone():
+    # Regression: make_contracts decoded with errors="cp1252_fallback" but never imported the module that
+    # registers it, so `python -m pricecheck.silver.make_contracts` crashed whenever it ran in a fresh
+    # process (the Airflow refresh_contracts task). A subprocess keeps other tests' imports from hiding it.
+    import subprocess
+    import sys
+
+    code = "import codecs, pricecheck.silver.make_contracts; codecs.lookup_error('cp1252_fallback')"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True).returncode == 0

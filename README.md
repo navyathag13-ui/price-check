@@ -31,6 +31,7 @@ evidence) and `docs/phaseN_report.md` for the generated, numbers-only reports be
 - An anomaly detector that catches **81.3%** of 54,000 deliberately injected pricing errors
 - Three ways of matching hospital descriptions to billing codes (fuzzy, embeddings, LLM), compared head to head on a labelled test set
 - A Spark versus DuckDB benchmark up to **164.5 million rows**
+- An **Airflow DAG** that runs the whole pipeline weekly with a quality gate before the gold build; a real run on all 41.1M rows finished in 45 seconds with every dbt test passing
 - dbt star schema with 27 tests, a FastAPI + GraphQL API, a Flask REST API, and a Streamlit dashboard
 - Terraform for six Azure services, **applied to a real Azure subscription** (15 resources, 2026-09-23), with the serving tables loaded into Azure SQL (about 128,000 rows in the largest)
 - 24 written architecture decision records, and a green GitHub Actions pipeline
@@ -57,7 +58,8 @@ So this is a full pipeline, built in nine phases: download the files politely, c
 | Serving | FastAPI with Strawberry GraphQL, a Flask REST API with a pandas compare endpoint, Streamlit dashboard, T-SQL views for Azure SQL |
 | Cloud (deployed with Terraform) | Terraform with the `azurerm` 4.x provider: Data Lake Gen2, Azure SQL, Data Factory, Log Analytics, Application Insights, Event Hubs, a budget alert |
 | Streaming (stretch goal) | Spark Structured Streaming on file-change events |
-| CI | GitHub Actions: ruff, pytest, dbt build against committed fixtures, `terraform validate` |
+| Orchestration | Apache Airflow 2.10: a weekly DAG with retries, one run at a time and a quality gate |
+| CI | GitHub Actions: ruff, pytest, dbt build against committed fixtures, Airflow DAG checks, `terraform validate` |
 
 ## What came out
 
@@ -71,9 +73,48 @@ The numbers below come from the reports in `docs/`, which the code in this repo 
 
 **DuckDB versus Spark.** DuckDB was faster than Spark at every size I tried, from about 1 million to 164.5 million rows, on one MacBook Air, and the gap narrows as the data approaches DuckDB's memory limit. (The two largest sizes are single runs on duplicated data, so treat them as indicative.)
 
-**Tests and CI.** 127 tests pass locally, and GitHub Actions passes ([latest run](https://github.com/navyathag13-ui/price-check/actions/runs/35917455577)). CI runs lint, the tests that don't need the multi-gigabyte raw files, `dbt build` against committed fixtures, and `terraform validate`; the data-dependent tests run on the full dataset locally.
+**Tests and CI.** 134 tests pass locally, plus 5 Airflow DAG tests in their own CI job, and GitHub Actions passes ([latest run](https://github.com/navyathag13-ui/price-check/actions/runs/35917455577)). CI runs lint, the tests that don't need the multi-gigabyte raw files, `dbt build` against committed fixtures, and `terraform validate`; the data-dependent tests run on the full dataset locally.
 
 **Cloud.** On 2026-09-23 I ran `terraform apply` from Azure Cloud Shell (`terraform/cloudshell_deploy.sh`) and it created all 15 resources in my subscription's `rg-pricecheck` group: a Data Lake Gen2 storage account with `bronze` and `delta` containers, an Azure SQL server and database, Data Factory, Log Analytics, Application Insights, an Event Hubs namespace with a hub and two access rules, and a monthly budget alert. I then loaded the four gold summary tables into the Azure SQL database (21, 79,213, 128,372 and 21 rows), and the T-SQL view returned 128,372 rows live from Azure. The full pipeline and the 41-million-row history run locally, and the small serving tables live in Azure SQL. Next up: uploading the Delta history to the storage account and scheduling daily loads with Data Factory. Along the way I found that this subscription restricts new SQL servers in `northcentralus`, so the SQL server lives in `westus` (a separate `sql_location` variable). Cost estimates are in `docs/COST_REPORT.md`.
+
+## Running it on a schedule with Airflow
+
+`dags/price_check_pipeline.py` runs the pipeline end to end once a week:
+
+```
+download_bronze -> refresh_contracts -> load_history -> quality_gate -> dbt_build
+```
+
+- **Incremental by design.** The downloader skips sources it already stored (set the `refetch`
+  param to re-download), and the history load skips any hospital whose file hash is already in
+  the Delta ingestion ledger, so a quiet week costs seconds, not an 8.67 GB reload.
+- **Quality gate.** Before rebuilding gold, `pricecheck.orchestration.gate` reads this run's silver
+  log and fails the run if more than 25% of the sources it processed were quarantined (the
+  `max_quarantine_share` param). One bad hospital is normal; many at once usually means a shared
+  cause, and gold built on top of it would quietly drop hospitals from every comparison. The gate
+  doesn't retry, because retrying won't fix data.
+- **Safe to leave running.** Two retries with exponential backoff on every other task, timeouts on
+  every task, `max_active_runs=1` so two runs never write the same Delta table, and no backfill.
+- **Airflow only orchestrates.** Tasks call the project's own Python and dbt (`PRICECHECK_PYTHON`,
+  `PRICECHECK_DBT`), so Airflow's pinned dependencies never mix with the pipeline's.
+
+**A real run (2026-11-30).** `airflow dags test price_check_pipeline` on the full local dataset
+finished all five tasks in 45 seconds: all 21 sources were unchanged and skipped, the gate passed,
+and `dbt build` rebuilt 10 models over 41,134,669 history rows with 41 of 42 nodes passing and
+one warning (the existing warn-level `assert_min_amount_le_max_amount` check, 383,304 rows where a
+hospital published a minimum above its maximum).
+
+The first run also found a real bug: `python -m pricecheck.silver.make_contracts` crashed in a
+fresh process because it decoded with a custom error handler registered in a module it never
+imported. Earlier runs had always imported that module first. It's fixed, with a regression test
+that runs the import in a subprocess.
+
+```bash
+pip install "apache-airflow==2.10.5" --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt
+export AIRFLOW__CORE__DAGS_FOLDER="$(pwd)/dags"
+airflow db migrate
+airflow dags test price_check_pipeline   # one full pass, no scheduler needed
+```
 
 ## How it came together
 

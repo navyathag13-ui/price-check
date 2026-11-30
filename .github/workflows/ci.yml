@@ -20,7 +20,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Lint (ruff)
-        run: ruff check src tests scripts dashboard
+        run: ruff check src tests scripts dashboard dags
       - name: Unit + property tests
         # No raw bronze data in the repo (multi-GB, gitignored) -- every data-dependent test skips cleanly
         # rather than failing; see tests/test_contracts.py and DECISIONS.md for how that's guaranteed.
@@ -64,6 +64,25 @@ jobs:
           ANOMALY_FLAGS_PATH: ${{ github.workspace }}/data/ci_fixtures/flags.parquet
           HOSPITAL_REGISTRY_PATH: ${{ github.workspace }}/data/ci_fixtures/hospitals.csv
         run: dbt build
+
+  airflow-dag:
+    # Imports the DAG with the real Airflow and checks its shape: task order, retries,
+    # the weekly schedule and one run at a time. Airflow pins its own dependency set,
+    # so it gets its own job and constraints file instead of joining the dev install.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Airflow with its published constraints
+        run: |
+          pip install "apache-airflow==2.10.5" pytest \
+            --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt
+      - name: DAG structure tests
+        env:
+          PYTHONPATH: src
+        run: pytest -q tests/test_airflow_dag.py
 
   terraform:
     runs-on: ubuntu-latest
